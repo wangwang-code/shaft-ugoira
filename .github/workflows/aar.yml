@@ -15,7 +15,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      NDK_VERSION: '28.2.13676358'
+      NDK_RELEASE: r28c
+      NDK_SHA256: dfb20d396df28ca02a8c708314b814a4d961dc9074f9a161932746f815aa552f
     outputs:
       aar: ${{ steps.package.outputs.aar }}
       size: ${{ steps.package.outputs.size }}
@@ -27,13 +28,15 @@ jobs:
         run: cargo test --locked
       - name: Install the pinned Android NDK
         run: |
-          if [[ ! -f "$ANDROID_HOME/ndk/$NDK_VERSION/source.properties" ]]; then
-            sdkmanager "ndk;$NDK_VERSION"
-          fi
+          archive="$RUNNER_TEMP/android-ndk-$NDK_RELEASE-linux.zip"
+          curl --fail --location --retry 3 --output "$archive" \
+            "https://dl.google.com/android/repository/android-ndk-$NDK_RELEASE-linux.zip"
+          printf '%s  %s\n' "$NDK_SHA256" "$archive" | sha256sum -c -
+          unzip -q "$archive" -d "$RUNNER_TEMP"
       - name: Build and check both Android ABIs
         id: package
         run: |
-          bash scripts/build-aar.sh "$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          bash scripts/build-aar.sh "$RUNNER_TEMP/android-ndk-$NDK_RELEASE/toolchains/llvm/prebuilt/linux-x86_64/bin"
           cd dist
           aar=$(basename ./*.aar)
           size=$(stat -c '%s' "$aar")
