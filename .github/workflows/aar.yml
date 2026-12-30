@@ -1,0 +1,70 @@
+name: Build AAR
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      NDK_VERSION: '28.2.13676358'
+    outputs:
+      aar: ${{ steps.package.outputs.aar }}
+      size: ${{ steps.package.outputs.size }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned Rust toolchain and targets
+        run: rustup show
+      - name: Run encoder tests
+        run: cargo test --locked
+      - name: Install the pinned Android NDK
+        run: |
+          if [[ ! -f "$ANDROID_HOME/ndk/$NDK_VERSION/source.properties" ]]; then
+            sdkmanager "ndk;$NDK_VERSION"
+          fi
+      - name: Build and check both Android ABIs
+        id: package
+        run: |
+          bash scripts/build-aar.sh "$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          cd dist
+          aar=$(basename ./*.aar)
+          size=$(stat -c '%s' "$aar")
+          sha256sum "$aar" > "$aar.sha256"
+          printf 'aar=%s\nsize=%s\n' "$aar" "$size" >> "$GITHUB_OUTPUT"
+          printf '### %s\n\n%s bytes\n' "$aar" "$size" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$aar" != "shaft-ugoira-${GITHUB_REF_NAME#v}.aar" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match $aar" >&2
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shaft-ugoira-aar
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v') && fromJSON(needs.build.outputs.size) > 5242880
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: shaft-ugoira-aar
+      - name: Publish the AAR and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          AAR_FILE: ${{ needs.build.outputs.aar }}
+        run: |
+          sha256sum -c "$AAR_FILE.sha256"
+          gh release create "$GITHUB_REF_NAME" "$AAR_FILE" "$AAR_FILE.sha256" --verify-tag --generate-notes
