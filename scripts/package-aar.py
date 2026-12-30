@@ -8,12 +8,13 @@ version = next(pkg["version"] for pkg in metadata["packages"] if pkg["id"] == me
 dist = Path("dist")
 dist.mkdir(exist_ok=True)
 aar = dist / f"shaft-ugoira-{version}.aar"
+temporary = aar.with_suffix(".aar.tmp")
 targets = {
     "arm64-v8a": "aarch64-linux-android",
     "x86_64": "x86_64-linux-android",
 }
 
-with ZipFile(aar, "w", compression=ZIP_DEFLATED, compresslevel=9) as archive:
+with ZipFile(temporary, "w", compression=ZIP_DEFLATED, compresslevel=9, strict_timestamps=False) as archive:
     archive.write("AndroidManifest.xml")
     archive.write("LICENSE", "META-INF/shaft-ugoira/LICENSE")
     for abi, target in targets.items():
@@ -31,4 +32,5 @@ with ZipFile(aar, "w", compression=ZIP_DEFLATED, compresslevel=9) as archive:
         for notice in sorted(notices):
             archive.write(notice, f'META-INF/shaft-ugoira/{package["name"]}-{package["version"]}/{notice.name}')
 
+temporary.replace(aar)
 print(f"{aar}: {aar.stat().st_size:,} bytes")
