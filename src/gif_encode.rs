@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rayon::prelude::*;
@@ -107,8 +107,7 @@ pub fn encode_frames_to_gif<W: Write, C: EncodeCallbacks>(
     write_gif_header(writer, canvas_w as u16, canvas_h as u16, &palette, repeat)?;
 
     // 3. Process frames in memory-bounded parallel batches.
-    let frame_rgb_bytes = width.saturating_mul(height).saturating_mul(3).max(1);
-    let batch_size = (TARGET_BATCH_MEMORY_BYTES / frame_rgb_bytes).clamp(1, MAX_BATCH_FRAMES);
+    let batch_size = frame_batch_size(width, height);
 
     let mut written_frames = 0usize;
     let mut first_frame_has_alpha: Option<bool> = None;
@@ -134,30 +133,7 @@ pub fn encode_frames_to_gif<W: Write, C: EncodeCallbacks>(
         let batch_paths = &frame_paths[batch_start..batch_end];
         let batch_delays = &delays_cs[batch_start..batch_end];
 
-        // 3a. Decode batch in parallel (pure Rust JPEG/PNG, zero JNI calls inside rayon).
-        let mut decoded_slots: Vec<DecodedSlot> = batch_paths
-            .par_iter()
-            .map(|path| {
-                if cancel.load(Ordering::Relaxed) {
-                    return DecodedSlot::Skip;
-                }
-                match decode_file_native(PathBuf::from(path).as_path()) {
-                    NativeDecodeOutcome::Decoded(frame) => DecodedSlot::Ready(frame),
-                    NativeDecodeOutcome::NeedFallback => DecodedSlot::NeedFallback,
-                    NativeDecodeOutcome::IoError(_) => DecodedSlot::Skip,
-                }
-            })
-            .collect();
-
-        // Resolve any fallback decodes on the calling JNI thread.
-        for (slot, path) in decoded_slots.iter_mut().zip(batch_paths.iter()) {
-            if matches!(slot, DecodedSlot::NeedFallback) {
-                match callbacks.fallback_decode(path)? {
-                    Some(frame) => *slot = DecodedSlot::Ready(frame),
-                    None => *slot = DecodedSlot::Skip,
-                }
-            }
-        }
+        let decoded_slots = decode_batch(batch_paths, &cancel, callbacks)?;
 
         // 3b. Normalize dimensions & map pixels to palette indices in parallel.
         let mut mapped_batch: Vec<Option<MappedFrame>> = decoded_slots
@@ -338,86 +314,80 @@ pub fn encode_frames_to_gif<W: Write, C: EncodeCallbacks>(
     Ok(())
 }
 
+fn frame_batch_size(width: usize, height: usize) -> usize {
+    let frame_rgb_bytes = width.saturating_mul(height).saturating_mul(3).max(1);
+    (TARGET_BATCH_MEMORY_BYTES / frame_rgb_bytes).clamp(1, MAX_BATCH_FRAMES)
+}
+
+fn decode_batch<C: EncodeCallbacks>(
+    batch_paths: &[impl AsRef<str> + Sync],
+    cancel: &AtomicBool,
+    callbacks: &mut C,
+) -> Result<Vec<DecodedSlot>, EncodeError> {
+    let mut decoded_slots: Vec<DecodedSlot> = batch_paths
+        .par_iter()
+        .map(|path| {
+            if cancel.load(Ordering::Relaxed) {
+                return DecodedSlot::Skip;
+            }
+            match decode_file_native(Path::new(path.as_ref())) {
+                NativeDecodeOutcome::Decoded(frame) => DecodedSlot::Ready(frame),
+                NativeDecodeOutcome::NeedFallback => DecodedSlot::NeedFallback,
+                NativeDecodeOutcome::IoError(_) => DecodedSlot::Skip,
+            }
+        })
+        .collect();
+
+    // Resolve any fallback decodes on the calling JNI thread.
+    for (slot, path) in decoded_slots.iter_mut().zip(batch_paths.iter()) {
+        if matches!(slot, DecodedSlot::NeedFallback) {
+            match callbacks.fallback_decode(path.as_ref())? {
+                Some(frame) => *slot = DecodedSlot::Ready(frame),
+                None => *slot = DecodedSlot::Skip,
+            }
+        }
+    }
+    Ok(decoded_slots)
+}
+
 fn build_global_palette<C: EncodeCallbacks>(
     frame_paths: &[String],
     cancel: &AtomicBool,
     callbacks: &mut C,
 ) -> Result<(u32, u32, Palette), EncodeError> {
-    let total = frame_paths.len();
-    let pick_count = total.min(PALETTE_SAMPLE_FRAMES);
-    let mut sample_indices = Vec::with_capacity(pick_count);
-    for p in 0..pick_count {
-        let idx = (p * total) / pick_count;
-        if sample_indices.last().copied() != Some(idx) {
-            sample_indices.push(idx);
+    // Establish the canvas before scheduling parallel work. The first valid frame
+    // can be outside the evenly spaced samples when the animation starts with bad files.
+    let mut paths = frame_paths;
+    let first = loop {
+        let (path, rest) = paths.split_first().ok_or(EncodeError::NoFrames)?;
+        let decoded = match decode_file_native(Path::new(path)) {
+            NativeDecodeOutcome::Decoded(f) => Some(f),
+            NativeDecodeOutcome::NeedFallback => callbacks.fallback_decode(path)?,
+            NativeDecodeOutcome::IoError(_) => None,
+        };
+        if let Some(frame) = decoded {
+            break frame;
         }
-    }
-
-    // Decode sampled frames in parallel.
-    let mut decoded: Vec<(usize, DecodedSlot)> = sample_indices
-        .par_iter()
-        .map(|&idx| {
-            if cancel.load(Ordering::Relaxed) {
-                return (idx, DecodedSlot::Skip);
-            }
-            let outcome = match decode_file_native(PathBuf::from(&frame_paths[idx]).as_path()) {
-                NativeDecodeOutcome::Decoded(f) => DecodedSlot::Ready(f),
-                NativeDecodeOutcome::NeedFallback => DecodedSlot::NeedFallback,
-                NativeDecodeOutcome::IoError(_) => DecodedSlot::Skip,
-            };
-            (idx, outcome)
-        })
-        .collect();
-
-    for (idx, slot) in &mut decoded {
-        if matches!(slot, DecodedSlot::NeedFallback) {
-            match callbacks.fallback_decode(&frame_paths[*idx])? {
-                Some(f) => *slot = DecodedSlot::Ready(f),
-                None => *slot = DecodedSlot::Skip,
-            }
-        }
-    }
-
-    let mut canvas_dims = decoded
-        .first()
-        .and_then(|(idx, slot)| match (*idx, slot) {
-            (0, DecodedSlot::Ready(f)) => Some((f.width, f.height)),
-            _ => None,
-        });
-
-    let mut sampled_frames: Vec<DecodedFrame> = decoded
-        .into_iter()
-        .filter_map(|(_, slot)| match slot {
-            DecodedSlot::Ready(f) => Some(f),
-            _ => None,
-        })
-        .collect();
-
-    // If frame 0 failed to decode, scan linearly for the first valid frame so canvas dimensions
-    // always match the very first decodable frame (identical to historical AnimatedGifEncoder).
-    if canvas_dims.is_none() {
-        for path in frame_paths {
-            let maybe_frame = match decode_file_native(PathBuf::from(path).as_path()) {
-                NativeDecodeOutcome::Decoded(f) => Some(f),
-                NativeDecodeOutcome::NeedFallback => callbacks.fallback_decode(path)?,
-                NativeDecodeOutcome::IoError(_) => None,
-            };
-            if let Some(f) = maybe_frame {
-                canvas_dims = Some((f.width, f.height));
-                if sampled_frames.is_empty() {
-                    sampled_frames.push(f);
-                }
-                break;
-            }
-        }
-    }
-
-    let (canvas_w, canvas_h) = canvas_dims.ok_or(EncodeError::NoFrames)?;
-
-    let per_frame_budget = (PALETTE_SAMPLE_PIXELS / sampled_frames.len()).max(1);
+        paths = rest;
+    };
+    let (canvas_w, canvas_h) = (first.width, first.height);
+    let pick_count = paths.len().min(PALETTE_SAMPLE_FRAMES);
+    let per_frame_budget = PALETTE_SAMPLE_PIXELS / pick_count;
     let mut hist = WuHistogram::new();
-    for frame in &sampled_frames {
-        hist.add_sampled_frame(&frame.rgb, frame.alpha.as_deref(), per_frame_budget);
+    hist.add_sampled_frame(&first.rgb, first.alpha.as_deref(), per_frame_budget);
+    drop(first);
+
+    // Retain only histogram moments between batches. Frame zero was sampled above.
+    let samples: Vec<_> = (1..pick_count)
+        .map(|i| &paths[i * paths.len() / pick_count])
+        .collect();
+    let batch_size = frame_batch_size(canvas_w as usize, canvas_h as usize);
+    for batch in samples.chunks(batch_size) {
+        for slot in decode_batch(batch, cancel, callbacks)? {
+            if let DecodedSlot::Ready(frame) = slot {
+                hist.add_sampled_frame(&frame.rgb, frame.alpha.as_deref(), per_frame_budget);
+            }
+        }
     }
     let palette = hist.build_palette(MAX_OPAQUE_COLORS);
     Ok((canvas_w, canvas_h, palette))

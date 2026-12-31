@@ -490,6 +490,22 @@ mod tests {
     }
 
     #[test]
+    fn palette_starts_at_first_decodable_frame_even_between_samples() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid = dir.path().join("valid.png");
+        write_png_rgb(&valid, 16, 8, &[200; 16 * 8 * 3]);
+        let mut paths = vec![dir.path().join("missing").to_string_lossy().into_owned(); 24];
+        paths[1] = valid.to_string_lossy().into_owned();
+        let mut out = Vec::new();
+        let mut cb = TestCallbacks::new();
+        encode_frames_to_gif(&paths, &[4; 24], 0, &mut out, &mut cb).unwrap();
+        let (width, height, frames) = decode_gif_all_frames(&out);
+        assert_eq!((width, height, frames.len()), (16, 8, 1));
+        assert_eq!(&frames[0].1[..4], &[200, 200, 200, 255]);
+        assert_eq!(cb.progress_history.len(), paths.len());
+    }
+
+    #[test]
     fn cancellation_aborts_promptly() {
         let dir = tempfile::tempdir().unwrap();
         let mut paths = Vec::new();
